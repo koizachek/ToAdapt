@@ -1,0 +1,97 @@
+name: Abgabengenerierung prüfen
+
+# Prüft alle 12 Stunden, ob die Produktion aus einer Abgabe ein echtes
+# Briefing erzeugt (Upload → Modellaufruf → Briefing). Schlägt fehl, wenn das
+# Backend nicht antwortet oder nur der Platzhaltertext entsteht
+# (evaluation_status != ok) — Vorfall 2026-11-30: Modell beim Router entfernt,
+# Uploads meldeten trotzdem "done".
+#
+# Braucht die Repository-Secrets TOADAPT_BACKEND_URL und TOADAPT_API_KEY.
+# Der Test-Upload läuft unter dem Konto "healthcheck" und wird danach gelöscht.
+
+on:
+  schedule:
+    - cron: "0 5,17 * * *"   # 05:00 und 17:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: briefing-healthcheck
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BACKEND_URL: ${{ secrets.TOADAPT_BACKEND_URL }}
+      API_KEY: ${{ secrets.TOADAPT_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Beispielabgabe bereitstellen
+        run: |
+          mkdir -p "$RUNNER_TEMP/abgabe"
+          unzip -q docs/beispiele/Pilot-Test_TP1_UEG01_UEG02.zip TP1_UEG01_SG2.pptx -d "$RUNNER_TEMP/abgabe"
+
+      - name: Backend erreichbar
+        run: |
+          test -n "$BACKEND_URL" || { echo "::error::Secret TOADAPT_BACKEND_URL fehlt"; exit 1; }
+          test -n "$API_KEY" || { echo "::error::Secret TOADAPT_API_KEY fehlt"; exit 1; }
+          code=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' "$BACKEND_URL/health" || true)
+          echo "/health: HTTP $code"
+          test "$code" = "200" || { echo "::error::Backend nicht erreichbar (/health: HTTP $code)"; exit 1; }
+
+      - name: Abgabe hochladen und Briefing erzeugen
+        run: |
+          code=$(curl -sS -m 420 -o "$RUNNER_TEMP/upload.json" -w '%{http_code}' \
+            -H "X-API-Key: $API_KEY" -H "X-Teacher-Id: healthcheck" \
+            -F "file=@$RUNNER_TEMP/abgabe/TP1_UEG01_SG2.pptx" -F "sync=1" \
+            "$BACKEND_URL/briefings/upload" || true)
+          echo "Upload: HTTP $code"
+          case "$code" in
+            200|202) ;;
+            *) echo "::error::Upload fehlgeschlagen (HTTP $code)"; exit 1 ;;
+          esac
+
+      - name: Ergebnis prüfen
+        run: |
+          python3 - "$RUNNER_TEMP/upload.json" <<'EOF'
+          import json, sys
+
+          batch = json.load(open(sys.argv[1]))
+          briefings = batch.get("briefings") or []
+          # Nur Statusfelder ausgeben — die Logs dieses Repos sind öffentlich.
+          print("Batch-Status:", batch.get("status"), "| Briefings:", len(briefings))
+          problems = []
+          if batch.get("status") != "done":
+              problems.append(f"Batch-Status ist {batch.get('status')!r}, Fehler: {batch.get('error')!r}")
+          if not briefings:
+              problems.append("Kein Briefing erzeugt")
+          for b in briefings:
+              print("evaluation_status:", b.get("evaluation_status"), "| status:", b.get("status"))
+              if b.get("evaluation_status") != "ok":
+                  problems.append(
+                      f"Briefing ist kein echtes Modell-Ergebnis: evaluation_status={b.get('evaluation_status')!r} "
+                      f"({b.get('review_reason')!r})"
+                  )
+              elif not ((b.get("briefing") or {}).get("baustein1") or {}).get("tragende_argumente"):
+                  problems.append("Briefing ohne Inhalt (keine tragenden Argumente)")
+          for p in problems:
+              print(f"::error::{p}")
+          sys.exit(1 if problems else 0)
+          EOF
+
+      - name: Test-Upload wieder löschen
+        if: always()
+        run: |
+          test -s "$RUNNER_TEMP/upload.json" || exit 0
+          batch_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("batch_id") or "")' "$RUNNER_TEMP/upload.json" 2>/dev/null || true)
+          test -n "$batch_id" || exit 0
+          code=$(curl -sS -m 60 -o /dev/null -w '%{http_code}' -X DELETE \
+            -H "X-API-Key: $API_KEY" -H "X-Teacher-Id: healthcheck" \
+            "$BACKEND_URL/briefings/batches/$batch_id" || true)
+          echo "Löschen: HTTP $code"
+          test "$code" = "200" || { echo "::error::Test-Upload konnte nicht gelöscht werden (HTTP $code)"; exit 1; }
