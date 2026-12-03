@@ -71,7 +71,7 @@ class _StubCompletions:
     async def create(self, **kwargs):
         self.last_kwargs = kwargs
         return SimpleNamespace(
-            model="mistral/mistral-medium-3-5",
+            model="mistral/mistral-medium-latest",
             usage=SimpleNamespace(
                 prompt_tokens=3000, completion_tokens=200, total_tokens=3200,
                 prompt_tokens_details=SimpleNamespace(cached_tokens=2700),
@@ -130,3 +130,42 @@ def test_complete_raises_on_empty_response(monkeypatch):
     stub.create = empty_create
     with pytest.raises(RuntimeError):
         asyncio.run(client.complete(system=None, messages=[{"role": "user", "content": "x"}], max_tokens=10))
+
+
+def test_complete_falls_back_when_primary_model_is_gone(monkeypatch):
+    """Vorfall 2026-11-30: der Router nahm die Modell-ID aus dem Angebot (404).
+    Der Aufruf muss dann mit dem nächsten Modell der Kette gelingen."""
+    from openai import OpenAIError
+    import backend.llm as llm
+
+    monkeypatch.setattr(llm, "REQUESTY_FALLBACK_MODELS", ["mistral/ersatz"])
+    client, stub = _stubbed_client(monkeypatch)
+    client.model = "mistral/entfernt"
+    tried: list[str] = []
+    ok_create = stub.create
+
+    async def create(**kwargs):
+        tried.append(kwargs["model"])
+        if kwargs["model"] == "mistral/entfernt":
+            raise OpenAIError("no longer available")
+        return await ok_create(**kwargs)
+
+    stub.create = create
+    text = asyncio.run(client.complete(system=None, messages=[{"role": "user", "content": "hi"}], max_tokens=10))
+    assert text == "Antwort"
+    assert tried == ["mistral/entfernt", "mistral/ersatz"]
+
+
+def test_complete_raises_when_all_models_fail(monkeypatch):
+    from openai import OpenAIError
+    import backend.llm as llm
+
+    monkeypatch.setattr(llm, "REQUESTY_FALLBACK_MODELS", ["mistral/ersatz"])
+    client, stub = _stubbed_client(monkeypatch)
+
+    async def create(**kwargs):
+        raise OpenAIError("down")
+
+    stub.create = create
+    with pytest.raises(OpenAIError):
+        asyncio.run(client.complete(system=None, messages=[{"role": "user", "content": "hi"}], max_tokens=10))

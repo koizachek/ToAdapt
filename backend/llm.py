@@ -29,7 +29,7 @@ import asyncio
 import os
 
 import structlog
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, OpenAIError
 
 logger = structlog.get_logger(__name__)
 
@@ -37,7 +37,18 @@ REQUESTY_BASE_URL = (
     os.environ.get("REQUESTY_BASE_URL", "").strip().strip('"\'')
     or "https://router.requesty.ai/v1"
 )
-DEFAULT_REQUESTY_MODEL = os.environ.get("REQUESTY_MODEL", "").strip() or "mistral/mistral-medium-3-5"
+DEFAULT_REQUESTY_MODEL = os.environ.get("REQUESTY_MODEL", "").strip() or "mistral/mistral-medium-latest"
+# Ersatzmodelle im Code (zusätzlich zu einer etwaigen Requesty-Policy): schlägt
+# der Aufruf mit dem Hauptmodell endgültig fehl (z.B. 404, weil der Router die
+# Modell-ID aus dem Angebot genommen hat — Vorfall 2026-11-30), wird derselbe
+# Request der Reihe nach an diese Modelle geschickt. Kommagetrennt; leer
+# gesetzt = kein Ersatzmodell.
+_fallback_raw = os.environ.get("REQUESTY_FALLBACK_MODELS")
+REQUESTY_FALLBACK_MODELS: list[str] = [
+    m.strip()
+    for m in (_fallback_raw if _fallback_raw is not None else "mistral/mistral-medium-latest,mistral/mistral-large-latest").split(",")
+    if m.strip()
+]
 
 LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "60"))
 LLM_MAX_RETRIES = int(os.environ.get("LLM_MAX_RETRIES", "2"))
@@ -144,12 +155,26 @@ class RequestyClient:
             system, messages, cache_system=cache_system
         )
 
-        async with _semaphore():
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=request_messages,
-                max_tokens=max_tokens,
-            )
+        candidates = [self.model] + [m for m in REQUESTY_FALLBACK_MODELS if m != self.model]
+        response = None
+        for idx, candidate in enumerate(candidates):
+            try:
+                async with _semaphore():
+                    response = await self.client.chat.completions.create(
+                        model=candidate,
+                        messages=request_messages,
+                        max_tokens=max_tokens,
+                    )
+                break
+            except OpenAIError as exc:
+                if idx == len(candidates) - 1:
+                    raise
+                logger.error(
+                    "llm_model_failed_using_fallback",
+                    model=candidate,
+                    fallback_model=candidates[idx + 1],
+                    error=str(exc)[:300],
+                )
 
         served_model = getattr(response, "model", None) or self.model
         usage = getattr(response, "usage", None)
